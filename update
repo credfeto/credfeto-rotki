@@ -1,0 +1,58 @@
+#!/bin/sh
+set -eu
+
+die() {
+    printf '\n\033[31m✗\033[0m %s\n' "$*" >&2
+    exit 1
+}
+
+success() {
+    printf '\n\033[32m✓\033[0m %s\n' "$*"
+}
+
+info() {
+    printf '\n\033[32m→\033[0m %s\n' "$*"
+}
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+
+# rotki runs as uid/gid 10001 and takes ownership of /data and /logs on its
+# first start. Keep in sync with the volumes in docker-compose.yml.
+ROTKI_UID=10001
+DATA_DIRS="/data/rotki/data /data/rotki/logs"
+
+create_data_dirs() {
+    for DIR in ${DATA_DIRS}; do
+        if [ ! -d "${DIR}" ]; then
+            info "Creating ${DIR}..."
+            sudo mkdir -p "${DIR}" || die "Failed to create ${DIR}"
+        fi
+        # The data dir holds the rotki databases: owner access only.
+        sudo chown "${ROTKI_UID}:${ROTKI_UID}" "${DIR}" || die "Failed to set the owner of ${DIR}"
+        sudo chmod 700 "${DIR}" || die "Failed to set the mode of ${DIR}"
+    done
+}
+
+main() {
+    cd "${SCRIPT_DIR}"
+    if [ "${UPDATE_ALREADY_PULLED:-}" != "1" ]; then
+        info "Updating repository..."
+        git pull
+        # sh has already parsed this script, so changes git pull just made to
+        # it would not run until next time. Re-run the freshly pulled copy.
+        UPDATE_ALREADY_PULLED=1 exec "${SCRIPT_DIR}/update" "$@"
+    fi
+
+    [ -f "${SCRIPT_DIR}/.env" ] || die "Missing ${SCRIPT_DIR}/.env - copy .env.example to .env and set ROTKI_SESSION_KEY (openssl rand -hex 32)."
+    chmod 600 "${SCRIPT_DIR}/.env"
+
+    create_data_dirs
+
+    info "Pulling latest images..."
+    sudo docker compose pull
+    info "Starting services..."
+    sudo docker compose up -d --remove-orphans
+    success "Update complete."
+}
+
+main "$@"

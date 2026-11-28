@@ -1,0 +1,42 @@
+---
+# rotki (https://docs.rotki.com/requirement-and-installation/docker) plus
+# Watchtower to keep it on the latest release. Data and logs are bind mounts
+# under /data/rotki, created and owned (uid/gid 10001) by ./update.
+
+name: rotki
+
+services:
+  # Keeps the :latest images up to date: Watchtower pulls a newer image for the
+  # same tag and recreates the container with the same mounts.
+  watchtower:
+    image: nickfedor/watchtower:latest
+    container_name: watchtower
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    restart: always
+    environment:
+      WATCHTOWER_NOTIFICATIONS_HOSTNAME: rotki
+      WATCHTOWER_CLEANUP: "true"
+      WATCHTOWER_SCHEDULE: "${WATCHTOWER_SCHEDULE:-0 52 * * * *}"
+
+  rotki:
+    image: rotki/rotki:latest
+    container_name: rotki
+    # Plain HTTP on container port 80. LAN only: never publish it to the
+    # internet; put TLS in front with the reverse proxies.
+    ports:
+      - "${ROTKI_PORT:-8084}:80"
+    volumes:
+      - /data/rotki/data:/data
+      - /data/rotki/logs:/logs
+      # Keeps the premium device identity stable across container recreates.
+      - /etc/machine-id:/etc/machine-id:ro
+    environment:
+      TZ: "${TZ:-Europe/London}"
+      ROTKI_SESSION_KEY: "${ROTKI_SESSION_KEY:?Set ROTKI_SESSION_KEY in .env (openssl rand -hex 32)}"
+      ROTKI_SESSION_COOKIE_SECURE: "${ROTKI_SESSION_COOKIE_SECURE:-forwarded}"
+    security_opt:
+      - no-new-privileges:true
+    # rotki asks for 20 s to shut down cleanly. Watchtower honours this too.
+    stop_grace_period: 20s
+    restart: always
