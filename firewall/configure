@@ -1,0 +1,105 @@
+#!/bin/sh
+
+# Locks rotki's published port down so that only the reverse proxies can reach
+# it. Called by ../update (via sudo) and by firewall/sync, as root.
+#
+# An nftables table of its own, rotki_ingress (ingress.nft.template, loaded by
+# rotki-ingress-firewall.service before Docker starts). firewalld cannot filter
+# it: Docker DNATs published ports itself, and firewalld accepts all DNATed
+# forwarded traffic ("ct status dnat accept") before its policies run. The
+# table matches the ORIGINAL destination port (the published ROTKI_PORT), not
+# the container port.
+#
+# ROTKI_FIREWALL_ENFORCE=true in .env drops what the table does not allow.
+# Otherwise (the default) unmatched traffic still flows and is only logged with
+# the prefix "rotki-ingress-unmatched: ". Run in observation mode, check the
+# log for anything legitimate, then enforce.
+#
+# SSH to the host is not handled here: it is the public zone's own rule set,
+# managed by the host's base configuration. Egress is not filtered yet.
+
+set -eu
+
+die() {
+    printf '\n\033[31m✗\033[0m %s\n' "$*" >&2
+    exit 1
+}
+
+info() {
+    printf '\n\033[32m→\033[0m %s\n' "$*"
+}
+
+[ "$(id -u)" -eq 0 ] || die "must run as root"
+
+# One run at a time: rotki-firewall-sync.timer can fire while ./update (or a
+# manual run) is still configuring.
+exec 9> /run/lock/credfeto-rotki-firewall.lock
+flock 9
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+ENV_FILE="${SCRIPT_DIR}/../.env"
+CONFIG_DIR="/etc/credfeto-rotki"
+# Keep in sync with firewall/sync.
+STATE_DIR="/var/lib/credfeto-rotki"
+
+env_value() {
+    [ -f "${ENV_FILE}" ] || return 0
+    grep -E "^[[:space:]]*$1[[:space:]]*=" "${ENV_FILE}" | tail -n 1 | cut -d= -f2- | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/^"\(.*\)"$/\1/'
+}
+
+ENFORCE="false"
+INGRESS_ACTION="# observation mode: log only"
+if [ "$(env_value ROTKI_FIREWALL_ENFORCE)" = "true" ]; then
+    ENFORCE="true"
+    INGRESS_ACTION="drop"
+fi
+
+# The published port, as in docker-compose.yml.
+ROTKI_PORT="$(env_value ROTKI_PORT)"
+ROTKI_PORT="${ROTKI_PORT:-8084}"
+case "${ROTKI_PORT}" in
+    '' | *[!0-9]*) die "ROTKI_PORT in .env is not a port number: ${ROTKI_PORT}" ;;
+esac
+
+# The reverse proxies (Traefik): the only callers of rotki.
+PROXIES_V4="192.168.140.250 192.168.140.251"
+PROXIES_V6="2a02:8010:61d5:140::250 2a02:8010:61d5:140::251"
+
+nft_list() {
+    printf '%s' "$*" | sed 's/ /, /g'
+}
+
+info "Configuring firewall (enforce ${ENFORCE})..."
+
+install -d -m 755 "${CONFIG_DIR}"
+# The address lists are deliberately unquoted: nft_list joins its arguments.
+# shellcheck disable=SC2086
+sed -e "s|@INGRESS_ACTION@|${INGRESS_ACTION}|" \
+    -e "s|@ROTKI_PORT@|${ROTKI_PORT}|g" \
+    -e "s|@PROXIES4@|$(nft_list ${PROXIES_V4})|" \
+    -e "s|@PROXIES6@|$(nft_list ${PROXIES_V6})|" \
+    "${SCRIPT_DIR}/ingress.nft.template" > "${CONFIG_DIR}/ingress.nft.new"
+nft -c -f "${CONFIG_DIR}/ingress.nft.new" || die "ingress.nft does not parse"
+mv "${CONFIG_DIR}/ingress.nft.new" "${CONFIG_DIR}/ingress.nft"
+install -m 644 "${SCRIPT_DIR}/rotki-ingress-firewall.service" /etc/systemd/system/rotki-ingress-firewall.service
+
+# Keep the firewall in step with the repo between ./update runs: firewall/sync
+# pulls and re-runs this script when anything under firewall/ changes. A
+# symlink, so the script finds the checkout it lives in.
+ln -sfn "${SCRIPT_DIR}/sync" /usr/local/sbin/rotki-firewall-sync
+install -m 644 "${SCRIPT_DIR}/rotki-firewall-sync.service" /etc/systemd/system/rotki-firewall-sync.service
+install -m 644 "${SCRIPT_DIR}/rotki-firewall-sync.timer" /etc/systemd/system/rotki-firewall-sync.timer
+
+systemctl daemon-reload
+systemctl enable rotki-ingress-firewall.service > /dev/null 2>&1
+# restart re-loads the table atomically (the file deletes and recreates it).
+systemctl restart rotki-ingress-firewall.service || die "Failed to load the ingress firewall"
+systemctl enable rotki-firewall-sync.timer > /dev/null 2>&1
+systemctl restart rotki-firewall-sync.timer
+
+# Record the commit whose firewall config is now live; firewall/sync compares
+# against it.
+install -d -m 755 "${STATE_DIR}"
+git -C "${SCRIPT_DIR}" rev-parse HEAD > "${STATE_DIR}/firewall-applied-head"
+
+info "Firewall configured (enforce ${ENFORCE})."
