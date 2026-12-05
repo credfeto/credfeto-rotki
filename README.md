@@ -41,12 +41,21 @@ Set these in `.env`:
 | `ROTKI_SESSION_KEY`           | none (required) | Session authentication key; `openssl rand -hex 32`, keep it stable    |
 | `ROTKI_PORT`                  | `8084`          | Host port the UI is published on (container port 80)                  |
 | `ROTKI_SESSION_COOKIE_SECURE` | `forwarded`     | Session cookie `Secure` flag; `forwarded` follows `X-Forwarded-Proto` |
+| `ROTKI_FIREWALL_ENFORCE`      | `false`         | `true` drops direct connections to the port; otherwise only logs them |
 | `TZ`                          | `Europe/London` | Container timezone                                                    |
 | `WATCHTOWER_SCHEDULE`         | `0 52 * * * *`  | Watchtower update schedule, 6-field cron with seconds first           |
 
 ## Security
 
-The rotki API (`/api`, `/colibri`, `/ws`) is open to anyone who can reach the port, apart from the session check that `ROTKI_SESSION_KEY` turns on. Even with it, the pre-login calls stay open (listing and creating accounts) and there is no brute-force protection on sign-in. Never publish the port to the internet: reach it on the LAN or through the reverse proxies only.
+The rotki API (`/api`, `/colibri`, `/ws`) is open to anyone who can reach the port, apart from the session check that `ROTKI_SESSION_KEY` turns on. Even with it, the pre-login calls stay open (listing and creating accounts) and there is no brute-force protection on sign-in. Never publish the port to the internet: reach it through the reverse proxies only.
+
+### Ingress firewall
+
+firewalld cannot filter Docker-published ports (Docker DNATs them, and firewalld accepts DNATed forwarded traffic before its zones and policies run), so `firewall/configure` loads an nftables table of its own, `inet rotki_ingress`, through `rotki-ingress-firewall.service` (ordered before `docker.service`, so a reboot never leaves the port unfiltered). It only looks at new connections to the published port (`ROTKI_PORT`) and accepts them from the two reverse proxies, `192.168.140.250`/`.251` and `2a02:8010:61d5:140::250`/`::251`.
+
+Anything else is logged (30 a minute) with the prefix `rotki-ingress-unmatched:`. With `ROTKI_FIREWALL_ENFORCE=true` in `.env` it is also dropped; otherwise it still gets through. Deploy in observation mode first, check `journalctl -k -g rotki-ingress-unmatched` for anything legitimate (for example the proxies connecting from another IPv6 address), then set it to `true` and run `./update` again.
+
+`./update` runs `firewall/configure`, which renders `/etc/credfeto-rotki/ingress.nft` from `firewall/ingress.nft.template`, checks it with `nft -c -f` and reloads the table. `rotki-firewall-sync.timer` (every 15 minutes) pulls the repo and re-runs it when anything under `firewall/` has changed. Inspect the live table with `sudo nft list table inet rotki_ingress`.
 
 ## Changelog
 

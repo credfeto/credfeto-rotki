@@ -52,6 +52,8 @@ main() {
     sudo docker compose pull
     info "Starting services..."
     sudo docker compose up -d --remove-orphans
+    info "Configuring the firewall..."
+    sudo "${SCRIPT_DIR}/firewall/configure" || die "Failed to configure the firewall"
     success "Update complete."
 }
 
