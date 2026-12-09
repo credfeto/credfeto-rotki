@@ -15,6 +15,7 @@ Please ADD ALL Changes to the UNRELEASED SECTION and not a specific release
 - Run rotki (rotki/rotki:latest) with Watchtower via docker compose; data under /data/rotki
 ### Fixed
 ### Changed
+- SDK - Updated DotNet SDK to 11.0.101
 ### Deprecated
 ### Removed
 ### Deployment Changes
